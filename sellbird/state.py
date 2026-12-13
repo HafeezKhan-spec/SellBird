@@ -10,6 +10,7 @@ upgrade cleanly in place.
 """
 
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -329,8 +330,10 @@ MIGRATIONS: list[str] = [
     -- Backfill: the old email_verified flag over-reported (pattern guesses
     -- at any MX-bearing domain were marked verified), so every existing
     -- address is downgraded to an honest 'guess' and must re-verify.
+    -- Only rows still missing a status: a replay (the column already
+    -- existed, so the ADD above is skipped) must not wipe verified rows.
     UPDATE prospects SET email_status = 'guess', email_verified = 0
-        WHERE email != '';
+        WHERE email != '' AND COALESCE(email_status, '') = '';
 
     CREATE TABLE IF NOT EXISTS email_patterns (
         domain TEXT PRIMARY KEY,
@@ -499,7 +502,7 @@ MIGRATIONS: list[str] = [
         SELECT MAX(observed_at) FROM observations
         WHERE observations.company_id = companies.id
           AND observations.collector = 'profile'
-    ) WHERE id IN (
+    ) WHERE profile_checked_at IS NULL AND id IN (
         SELECT DISTINCT company_id FROM observations WHERE collector = 'profile'
     );
     """,
@@ -521,7 +524,8 @@ MIGRATIONS: list[str] = [
     # 'earlier' (approved before this was recorded), '' (not approved) ──
     """
     ALTER TABLE outbox ADD COLUMN approved_by TEXT DEFAULT '';
-    UPDATE outbox SET approved_by = 'earlier' WHERE status IN ('approved', 'sending');
+    UPDATE outbox SET approved_by = 'earlier'
+        WHERE status IN ('approved', 'sending') AND COALESCE(approved_by, '') = '';
     """,
     # ── v14: each recipient's time zone, for the send window ──
     """
@@ -570,9 +574,14 @@ MIGRATIONS: list[str] = [
     ALTER TABLE prospects ADD COLUMN stage TEXT DEFAULT 'new';
     ALTER TABLE prospects ADD COLUMN stage_changed_at TIMESTAMP;
     ALTER TABLE prospects ADD COLUMN lead_source TEXT DEFAULT 'cold_email';
-    UPDATE prospects SET stage = 'talking' WHERE status IN ('replied', 'interested', 'accepted_offer');
-    UPDATE prospects SET stage = 'meeting_booked' WHERE status = 'meeting';
-    UPDATE prospects SET stage = 'lost' WHERE status IN ('not_interested', 'opted_out', 'lost', 'bounced');
+    -- stage = 'new' is the column default, so a first run still rewrites
+    -- every existing row. A replay leaves a stage the user already set.
+    UPDATE prospects SET stage = 'talking'
+        WHERE stage = 'new' AND status IN ('replied', 'interested', 'accepted_offer');
+    UPDATE prospects SET stage = 'meeting_booked'
+        WHERE stage = 'new' AND status = 'meeting';
+    UPDATE prospects SET stage = 'lost'
+        WHERE stage = 'new' AND status IN ('not_interested', 'opted_out', 'lost', 'bounced');
     CREATE INDEX IF NOT EXISTS idx_prospects_stage ON prospects(stage);
     CREATE TABLE IF NOT EXISTS stage_events (id TEXT PRIMARY KEY, prospect_id TEXT NOT NULL,
       from_stage TEXT DEFAULT '', to_stage TEXT NOT NULL, changed_by TEXT DEFAULT 'sellbird',
@@ -681,6 +690,37 @@ MIGRATIONS: list[str] = [
     """,
 ]
 
+# SQLite has no "ADD COLUMN IF NOT EXISTS". When the columns are already
+# present but PRAGMA user_version is still behind (a migration stopped
+# after the ALTER, or the schema was built ahead of the version stamp),
+# replaying the script raises "duplicate column name" and startup stops.
+_ADD_COLUMN_SQL = re.compile(
+    r"ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b[^;]*;",
+    re.IGNORECASE,
+)
+
+
+async def _table_columns(db, table: str) -> set[str]:
+    async with db.execute(f"PRAGMA table_info({table})") as cursor:
+        rows = await cursor.fetchall()
+    return {row[1].lower() for row in rows}
+
+
+async def _skip_existing_columns(db, script: str) -> str:
+    """Remove ADD COLUMN statements for columns that are already present."""
+    pieces: list[str] = []
+    pos = 0
+    for match in _ADD_COLUMN_SQL.finditer(script):
+        pieces.append(script[pos:match.start()])
+        table, column = match.group(1), match.group(2)
+        if column.lower() not in await _table_columns(db, table):
+            pieces.append(match.group(0))
+        pos = match.end()
+    pieces.append(script[pos:])
+    return "".join(pieces)
+
+
 # The deal on a person (set_deal) and the agent's request log.
 DEAL_VALUE_MAX = 1_000_000_000
 DEAL_TEXT_MAX = 300
@@ -753,6 +793,7 @@ class StateManager:
 
             for target, script in enumerate(MIGRATIONS, start=1):
                 if version < target:
+                    script = await _skip_existing_columns(db, script)
                     await db.executescript(script)
                     await db.execute(f"PRAGMA user_version = {target}")
                     await db.commit()

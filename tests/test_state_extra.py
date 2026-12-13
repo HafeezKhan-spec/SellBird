@@ -38,6 +38,85 @@ async def test_init_db_creates_parent_dirs(tmp_path):
     assert os.path.exists(sm.db_path)
 
 
+@pytest.mark.asyncio
+async def test_init_db_skips_columns_that_already_exist(tmp_path):
+    """Schema can be ahead of user_version. Replaying must not raise or wipe rows."""
+    import sqlite3
+
+    from sellbird.state import MIGRATIONS
+
+    db_path = tmp_path / "ahead.db"
+    sm = StateManager(str(db_path))
+    await sm.init_db()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO prospects (id, email, email_verified, email_status, status, stage) "
+            "VALUES ('p1', 'ada@acme.test', 1, 'verified', 'replied', 'won')"
+        )
+        conn.execute(
+            "INSERT INTO outbox (id, prospect_id, kind, step, to_email, subject, body, "
+            "status, approved_by) "
+            "VALUES ('o1', 'p1', 'sequence', 1, 'ada@acme.test', 's', 'b', 'approved', 'you')"
+        )
+        conn.execute(
+            "INSERT INTO companies (id, name, profile_checked_at) "
+            "VALUES ('c1', 'Acme', '2026-01-01T00:00:00')"
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+
+    await sm.init_db()  # used to raise: duplicate column name: email_status
+
+    with sqlite3.connect(db_path) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        prospect = conn.execute(
+            "SELECT email_status, email_verified, stage FROM prospects WHERE id = 'p1'"
+        ).fetchone()
+        approved = conn.execute("SELECT approved_by FROM outbox WHERE id = 'o1'").fetchone()[0]
+        checked = conn.execute(
+            "SELECT profile_checked_at FROM companies WHERE id = 'c1'"
+        ).fetchone()[0]
+    assert version == len(MIGRATIONS)
+    assert prospect == ("verified", 1, "won")
+    assert approved == "you"
+    assert checked == "2026-01-01T00:00:00"
+
+
+@pytest.mark.asyncio
+async def test_upgrade_from_v3_still_adds_email_status(tmp_path):
+    """A database that really is at v3 still gains the column and the backfill."""
+    import sqlite3
+
+    from sellbird.state import MIGRATIONS
+
+    db_path = tmp_path / "old.db"
+    with sqlite3.connect(db_path) as conn:
+        for script in MIGRATIONS[:3]:
+            conn.executescript(script)
+        conn.execute(
+            "INSERT INTO prospects (id, email, email_verified, status) "
+            "VALUES ('p1', 'ada@acme.test', 1, 'replied')"
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+
+    sm = StateManager(str(db_path))
+    await sm.init_db()
+
+    with sqlite3.connect(db_path) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        prospect = conn.execute(
+            "SELECT email_status, email_verified, stage FROM prospects WHERE id = 'p1'"
+        ).fetchone()
+        company_cols = {row[1] for row in conn.execute("PRAGMA table_info(companies)")}
+        prospect_cols = {row[1] for row in conn.execute("PRAGMA table_info(prospects)")}
+    assert version == len(MIGRATIONS)
+    assert prospect == ("guess", 0, "talking")
+    assert "email_status" in prospect_cols
+    assert {"tech_stack_json", "signals_json", "external_id", "phone",
+            "prospects_checked_at", "profile_checked_at"} <= company_cols
+
+
 # ── Companies ──
 
 @pytest.mark.asyncio
