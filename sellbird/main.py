@@ -469,6 +469,12 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                     await record_send_phase(state, send_hold_reason([], "", ""))
                     await _run_agents([(name, run()) for name, run in send_tasks])
 
+            try:
+                from sellbird.integrations.gohighlevel import retry_due
+                await retry_due(state, config)
+            except Exception:
+                logger.info("GoHighLevel: retry pass skipped.")
+
             # 6. Log the action (best-effort; never kills the loop)
             try:
                 await state.log_action(action_type=action, agent="main")

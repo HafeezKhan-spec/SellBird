@@ -493,6 +493,10 @@ async def get_suite():
         hooks = len(getattr(config, "webhooks", []) or [])
         agent_off = (await state.get_setting(AGENT_ACCESS_KEY) or "") == "off"
         meetings = await count("SELECT COUNT(*) AS n FROM meetings")
+        from sellbird.integrations.gohighlevel import connection_status, resolved_settings
+        ghl_settings = await resolved_settings(state, config) if config is not None else {}
+        ghl_connected = connection_status(ghl_settings) == "connected" if ghl_settings else False
+        ghl_active = bool(ghl_settings.get("active")) if ghl_settings else False
 
         def part(name, what, st, screen, detail=""):
             return {"name": name, "what": what, "state": st, "label": SUITE_STATES[st],
@@ -533,6 +537,9 @@ async def get_suite():
             {"name": "Meetings and pipeline", "parts": [
                 part("Your booking link", "Replies offer your own booking link, and a booking stops follow-ups.",
                      "on" if booking_url else "set", "company", f"{meetings} booked" if meetings else ""),
+                part("GoHighLevel", "Hands interested replies to your GoHighLevel account. Off until you turn it on.",
+                     "on" if ghl_active else "set" if ghl_connected else "off", "ghl",
+                     "Transfer on" if ghl_active else "Not connected" if not ghl_connected else "Transfer off"),
                 part("Stages and deals", "Everyone by stage, with deal value, next step and history.", "on", "prospects"),
                 part("Events and webhooks", "Send every reply, lead, booking and stage change to your other tools.",
                      "on" if hooks else "off", "events"),
@@ -716,6 +723,183 @@ async def save_env_settings(request: Request):
                 if key in updates:
                     os.environ[key] = updates[key]
     return {"success": True}
+
+
+def _ghl_text(value, limit: int = 80) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.replace("\n", " ").replace("\r", " ").strip()
+    if "\x00" in cleaned or len(cleaned) > limit:
+        return ""
+    return cleaned
+
+
+def _ghl_view(settings: dict, counts: dict) -> dict:
+    from sellbird.integrations.gohighlevel import connection_status
+    status = connection_status(settings)
+    labels = {
+        "not_connected": "Not connected",
+        "untested": "Saved, not tested",
+        "connected": "Connected",
+        "error": "Connection failed",
+    }
+    return {
+        "status": status,
+        "status_label": labels.get(status, "Not connected"),
+        "enabled": bool(settings.get("enabled")),
+        "location_id": settings.get("location_id") or "",
+        "pipeline_id": settings.get("pipeline_id") or "",
+        "stage_id": settings.get("stage_id") or "",
+        "token_set": bool(settings.get("token_set")),
+        "location_name": settings.get("location_name") or "",
+        "last_test_at": settings.get("last_test_at") or "",
+        "counts": counts,
+    }
+
+
+@app.get("/api/ghl")
+async def ghl_status():
+    """Connection and transfer counts. The token is never included."""
+    from sellbird.config import load_config
+    from sellbird.integrations.gohighlevel import resolved_settings
+    state = _state()
+    await state.init_db()
+    try:
+        config = load_config()
+    except Exception:
+        config = None
+    settings = await resolved_settings(state, config)
+    counts = await state.ghl_transfer_counts()
+    view = _ghl_view(settings, counts)
+    view["transfers"] = await state.list_ghl_transfers()
+    return view
+
+
+@app.post("/api/ghl")
+async def ghl_save(request: Request):
+    """Save the location, pipeline and switch. A new token is written to .env."""
+    from sellbird.config import load_config
+    from sellbird.integrations.gohighlevel import TOKEN_ENV, resolved_settings
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return JSONResponse({"success": False, "message": "Invalid request."}, status_code=400)
+    location_id = _ghl_text(data.get("location_id", ""), 80)
+    pipeline_id = _ghl_text(data.get("pipeline_id", ""), 80)
+    stage_id = _ghl_text(data.get("stage_id", ""), 80)
+    if data.get("location_id") and not location_id:
+        return JSONResponse({"success": False, "message": "Location ID is not valid."}, status_code=400)
+    enabled = bool(data.get("enabled"))
+    token = data.get("token")
+    state = _state()
+    await state.init_db()
+    if isinstance(token, str) and token.strip():
+        token = token.replace("\n", "").replace("\r", "").strip()
+        if len(token) < 10 or len(token) > 4000:
+            return JSONResponse({"success": False, "message": "That token does not look valid."},
+                                status_code=400)
+        async with _env_lock:
+            try:
+                _write_env_file({TOKEN_ENV: token})
+            except Exception as e:
+                logger.warning("Failed to write .env: %s", type(e).__name__)
+                return JSONResponse({"success": False, "message": "Could not store the token."},
+                                    status_code=500)
+        os.environ[TOKEN_ENV] = token
+    try:
+        config = load_config()
+    except Exception:
+        config = None
+    current = await resolved_settings(state, config)
+    if enabled and not (current["token_set"] and location_id):
+        return JSONResponse(
+            {"success": False, "message": "Add the token and Location ID before turning transfer on."},
+            status_code=400)
+    await state.set_setting("ghl_saved", "1")
+    await state.set_setting("ghl_enabled", "1" if enabled else "0")
+    await state.set_setting("ghl_location_id", location_id)
+    await state.set_setting("ghl_pipeline_id", pipeline_id)
+    await state.set_setting("ghl_stage_id", stage_id)
+    settings = await resolved_settings(state, config)
+    return {"success": True, **_ghl_view(settings, await state.ghl_transfer_counts())}
+
+
+@app.post("/api/ghl/test")
+async def ghl_test():
+    """Check the saved token against the saved location. Nothing is created."""
+    from sellbird.config import load_config
+    from sellbird.integrations.gohighlevel import GhlClient, GhlError, resolved_settings
+    state = _state()
+    await state.init_db()
+    try:
+        config = load_config()
+    except Exception:
+        config = None
+    settings = await resolved_settings(state, config)
+    if not settings["token_set"] or not settings["location_id"]:
+        return JSONResponse({"success": False, "message": "Add the token and Location ID first."},
+                            status_code=400)
+    client = GhlClient(settings["token"], settings["location_id"])
+    try:
+        name = await client.test_connection()
+    except GhlError as e:
+        await state.set_setting("ghl_last_test", "fail")
+        await state.set_setting("ghl_last_test_at", "")
+        await state.set_setting("ghl_location_name", "")
+        logger.info("GoHighLevel test failed (HTTP %s).", e.status or "network")
+        return JSONResponse({"success": False, "message": str(e)[:200]}, status_code=400)
+    from datetime import datetime, timezone
+    await state.set_setting("ghl_last_test", "ok")
+    await state.set_setting("ghl_last_test_at", datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"))
+    await state.set_setting("ghl_location_name", name[:120])
+    settings = await resolved_settings(state, config)
+    return {"success": True, "message": f"Connected to {name}.",
+            **_ghl_view(settings, await state.ghl_transfer_counts())}
+
+
+@app.get("/api/ghl/pipelines")
+async def ghl_pipelines():
+    from sellbird.config import load_config
+    from sellbird.integrations.gohighlevel import GhlClient, GhlError, resolved_settings
+    state = _state()
+    await state.init_db()
+    try:
+        config = load_config()
+    except Exception:
+        config = None
+    settings = await resolved_settings(state, config)
+    if not settings["token_set"] or not settings["location_id"]:
+        return {"pipelines": [], "message": "Not connected"}
+    client = GhlClient(settings["token"], settings["location_id"])
+    try:
+        rows = await client.pipelines()
+    except GhlError as e:
+        logger.info("GoHighLevel pipelines failed (HTTP %s).", e.status or "network")
+        return JSONResponse({"pipelines": [], "message": str(e)[:200]}, status_code=400)
+    return {"pipelines": rows}
+
+
+@app.post("/api/ghl/retry/{prospect_id}")
+async def ghl_retry(prospect_id: str):
+    from sellbird.config import load_config
+    from sellbird.integrations.gohighlevel import GhlError, retry_transfer
+    if not prospect_id or len(prospect_id) > 80 or not prospect_id.replace("-", "").replace("_", "").isalnum():
+        return JSONResponse({"success": False, "message": "Unknown transfer."}, status_code=404)
+    state = _state()
+    await state.init_db()
+    try:
+        config = load_config()
+    except Exception as e:
+        return JSONResponse({"success": False, "message": "Sellbird's settings could not be read."},
+                            status_code=500)
+    try:
+        row = await retry_transfer(state, config, prospect_id, force=True)
+    except GhlError as e:
+        return JSONResponse({"success": False, "message": str(e)[:200]}, status_code=400)
+    return {"success": row.get("status") == "transferred", "status": row.get("status"),
+            "error": row.get("last_error") or ""}
 
 
 @app.post("/api/trulyinbox/connect")

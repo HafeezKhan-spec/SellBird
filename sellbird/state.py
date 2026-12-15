@@ -688,6 +688,32 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── v24: GoHighLevel transfers ──
+    # One row per person. "transferred" is written only after HighLevel
+    # confirms the contact. A retry continues the same row, so a second
+    # contact or opportunity is not opened.
+    """
+    CREATE TABLE IF NOT EXISTS ghl_transfers (
+      prospect_id TEXT PRIMARY KEY,
+      conversation_id TEXT DEFAULT '',
+      email TEXT DEFAULT '',
+      name TEXT DEFAULT '',
+      classification TEXT DEFAULT '',
+      status TEXT DEFAULT 'pending',
+      contact_id TEXT DEFAULT '',
+      opportunity_id TEXT DEFAULT '',
+      note_id TEXT DEFAULT '',
+      attempts INTEGER DEFAULT 0,
+      last_error TEXT DEFAULT '',
+      temporary INTEGER DEFAULT 0,
+      payload_json TEXT DEFAULT '',
+      created_at TEXT DEFAULT '',
+      updated_at TEXT DEFAULT '',
+      transferred_at TEXT DEFAULT '',
+      next_retry_at TEXT DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_ghl_transfers_status ON ghl_transfers(status, next_retry_at);
+    """,
 ]
 
 # SQLite has no "ADD COLUMN IF NOT EXISTS". When the columns are already
@@ -3143,6 +3169,109 @@ class StateManager:
                 (key, str(value)),
             )
             await db.commit()
+
+    async def get_ghl_transfer(self, prospect_id: str) -> dict | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM ghl_transfers WHERE prospect_id = ?", (prospect_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+
+    async def save_ghl_transfer(self, prospect_id: str, fields: dict) -> None:
+        """Insert or update one transfer. Only known columns are written."""
+        allowed = {
+            "conversation_id", "email", "name", "classification", "status",
+            "contact_id", "opportunity_id", "note_id", "attempts", "last_error",
+            "temporary", "payload_json", "created_at", "updated_at",
+            "transferred_at", "next_retry_at",
+        }
+        clean = {k: fields[k] for k in allowed if k in fields}
+        existing = await self.get_ghl_transfer(prospect_id)
+        if existing is None:
+            clean.setdefault("created_at", _utcnow().isoformat())
+            clean.setdefault("updated_at", clean["created_at"])
+            cols = ["prospect_id", *clean.keys()]
+            values = [prospect_id, *clean.values()]
+            placeholders = ", ".join("?" for _ in cols)
+            async with self._connect() as db:
+                await db.execute(
+                    f"INSERT INTO ghl_transfers ({', '.join(cols)}) VALUES ({placeholders})",
+                    values,
+                )
+                await db.commit()
+            return
+        if not clean:
+            return
+        clean["updated_at"] = clean.get("updated_at") or _utcnow().isoformat()
+        assignments = ", ".join(f"{k} = ?" for k in clean)
+        async with self._connect() as db:
+            await db.execute(
+                f"UPDATE ghl_transfers SET {assignments} WHERE prospect_id = ?",
+                [*clean.values(), prospect_id],
+            )
+            await db.commit()
+
+    async def ghl_transfer_counts(self) -> dict[str, int]:
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT status, COUNT(*) FROM ghl_transfers GROUP BY status"
+            ) as cursor:
+                rows = await cursor.fetchall()
+        counts = {"transferred": 0, "pending": 0, "failed": 0}
+        for status, n in rows:
+            if status in counts:
+                counts[status] = n
+        return counts
+
+    async def list_ghl_transfers(self, limit: int = 50) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT prospect_id, email, name, classification, status, attempts, "
+                "last_error, created_at, updated_at, transferred_at "
+                "FROM ghl_transfers ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),),
+            ) as cursor:
+                return [dict(row) for row in await cursor.fetchall()]
+
+    async def ghl_due_retries(self, now_iso: str, limit: int = 10) -> list[dict]:
+        """Failed temporary transfers whose wait has passed, and pending ones."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM ghl_transfers WHERE "
+                "(status = 'pending') OR "
+                "(status = 'failed' AND temporary = 1 AND attempts < 5 "
+                " AND (next_retry_at = '' OR next_retry_at <= ?)) "
+                "ORDER BY updated_at ASC LIMIT ?",
+                (now_iso, max(1, min(int(limit), 50))),
+            ) as cursor:
+                return [dict(row) for row in await cursor.fetchall()]
+
+    async def first_sent_email(self, prospect_id: str) -> tuple[str, str]:
+        """Subject and body of the first email that was actually sent."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT subject, body FROM outbox WHERE prospect_id = ? AND status = 'sent' "
+                "ORDER BY step ASC, created_at ASC LIMIT 1",
+                (prospect_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        if not row:
+            return "", ""
+        return row[0] or "", row[1] or ""
+
+    async def campaign_name(self, campaign_id: str) -> str:
+        if not campaign_id:
+            return ""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT name FROM campaigns WHERE id = ?", (campaign_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        return (row[0] if row else "") or ""
 
     async def increment_setting(self, key: str, by: int = 1) -> int:
         current = await self.get_setting(key, "0")

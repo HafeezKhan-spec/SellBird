@@ -575,6 +575,7 @@ const SCREENS = {
   controls:      {place: 'setup', parent: 'setup'},
   activity:      {place: 'setup', parent: 'setup'},
   events:        {place: 'setup', parent: 'setup'},
+  ghl:           {place: 'setup', parent: 'setup'},
   texting:       {place: 'setup', parent: 'setup'},
   records:       {place: 'setup', parent: 'setup'},
   neveremail:    {place: 'setup', parent: 'setup'},
@@ -586,7 +587,7 @@ const SCREENS = {
 const SCREEN_ALIASES = {outbound: 'outbox', inbound: 'leads', inbox: 'conversations', people: 'prospects',
                         contacts: 'prospects', replies: 'conversations'};
 // Screens that are one decision or one form stay chat width.
-const CARD_SCREENS = ['company', 'settings', 'controls', 'help'];
+const CARD_SCREENS = ['company', 'settings', 'controls', 'help', 'ghl'];
 const PARENT_NAMES = {setup: 'Set up', prospects: 'People', mentions: 'Mentions', today: 'Today'};
 let _personId = '';     // whose page the person screen shows
 let _statKey = 'found';  // which number the stat screen shows
@@ -732,6 +733,7 @@ function loadCurrentTab() {
     case 'numbers': loadNumbers(); break;
     case 'setup': loadSetup(); break;
     case 'events': loadEvents(); break;
+    case 'ghl': loadGhl(); break;
     case 'leads': loadLeads(); break;
     case 'texts': loadTexts(); break;
     case 'suite': loadSuite(); break;
@@ -4240,6 +4242,7 @@ function setupHtml(st, engine, mode, setup) {
     sec('su-account', 'Account', '<div class="w">' +
       row('controls', 'Engine', 'Start and stop the loop that finds, writes and sends, and read its log',
           engine ? (running ? 'Running' : 'Stopped') : '', running ? 'good' : '') +
+      row('ghl', 'GoHighLevel', 'Hand interested replies to your GoHighLevel account. Off until you turn it on', '', '') +
       row('events', 'Events and webhooks', 'Send every reply, new lead, booking and stage change to the tools you already use', '', '') +
       row('activity', 'Activity', 'Every action Sellbird took, newest first', '', '') +
       row('help', 'Help', 'How it works, where files live, and fixes for the usual problems', '', '') +
@@ -4260,7 +4263,7 @@ function setupHtml(st, engine, mode, setup) {
 
 const SETUP_ICONS = {company: 'company', campaigns: 'campaigns', signals: 'signals', discover: 'discover', leads: 'inboxes', mentionsetup: 'message',
                      inboxes: 'inboxes', settings: 'settings', controls: 'controls', activity: 'activity', help: 'help',
-                     events: 'arrow', suite: 'sparkle', texting: 'message', records: 'check', neveremail: 'flag',
+                     events: 'arrow', ghl: 'arrow', suite: 'sparkle', texting: 'message', records: 'check', neveremail: 'flag',
                      limits: 'alert', agent: 'sparkle'};
 
 // ── Leads: people who came to you ──
@@ -5295,6 +5298,143 @@ async function personMeeting() {
   if (res && res.success) showToast('Meeting recorded. Follow-ups stop.', 'success');
   else showToast(failMsg(res, 'Could not record the meeting.'), 'error');
   loadPerson();
+}
+
+// ── GoHighLevel: hand positive replies to the team's account ──
+
+const GHL_STATUS = {not_connected: '', untested: 'wait', connected: 'good', error: 'bad'};
+
+async function loadGhl() {
+  const el = document.getElementById('ghl-body');
+  if (!el) return;
+  const data = await api('/api/ghl');
+  if (!data) { el.innerHTML = offlineState(); return; }
+  if (data.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read GoHighLevel', escHtml(data.error)); return; }
+  let pipelines = [];
+  if (data.token_set && data.location_id) {
+    const listed = await api('/api/ghl/pipelines');
+    pipelines = (listed && listed.pipelines) || [];
+  }
+  window._ghlPipelines = pipelines;
+  el.innerHTML = ghlHtml(data, pipelines);
+}
+
+function ghlHtml(data, pipelines) {
+  const counts = data.counts || {};
+  const tone = GHL_STATUS[data.status] || '';
+  const stages = [];
+  (pipelines || []).forEach(p => {
+    if (p.id === data.pipeline_id) (p.stages || []).forEach(s => stages.push(s));
+  });
+  const pipelineOptions = '<option value="">No pipeline</option>' + (pipelines || []).map(p =>
+    '<option value="' + escHtml(p.id) + '"' + (p.id === data.pipeline_id ? ' selected' : '') + '>' + escHtml(p.name) + '</option>').join('');
+  const stageOptions = '<option value="">No stage</option>' + stages.map(s =>
+    '<option value="' + escHtml(s.id) + '"' + (s.id === data.stage_id ? ' selected' : '') + '>' + escHtml(s.name) + '</option>').join('');
+  const rows = (data.transfers || []).map(t => {
+    const tag = t.status === 'transferred' ? 'good' : t.status === 'failed' ? 'bad' : 'wait';
+    const word = t.status === 'transferred' ? 'Transferred' : t.status === 'failed' ? 'Failed' : 'Pending';
+    const when = t.transferred_at || t.updated_at || t.created_at || '';
+    const retry = t.status === 'failed'
+      ? '<button type="button" class="btn btn-secondary btn-sm" onclick="retryGhl(' + jsq(t.prospect_id) + ', this)">Retry</button>'
+      : '';
+    return '<div class="row"><div class="grow"><p class="t">' + escHtml(t.name || t.email || 'Lead') + '</p>' +
+      '<p class="s">' + escHtml(t.classification || '') + (t.email ? ' · ' + escHtml(t.email) : '') +
+      (t.last_error ? ' · ' + escHtml(t.last_error) : '') + '</p></div>' +
+      '<span class="time">' + (when ? relTime(when) : '') + '</span>' +
+      '<span class="tag ' + tag + '">' + word + '</span>' + retry + '</div>';
+  }).join('');
+  return '<div class="card" style="margin-bottom:16px"><div class="row"><div class="grow"><p class="t">Connection</p>' +
+    '<p class="s">' + (data.location_name ? escHtml(data.location_name) : 'No sub-account checked yet') + '</p></div>' +
+    '<span class="tag ' + tone + '" id="ghl-status">' + escHtml(data.status_label || 'Not connected') + '</span></div></div>' +
+    '<div class="stats-grid" style="margin-bottom:16px">' +
+      [['Transferred', counts.transferred || 0], ['Pending', counts.pending || 0], ['Failed', counts.failed || 0]].map(s =>
+        '<div class="stat"><p class="n">' + s[1] + '</p><p class="l">' + s[0] + '</p></div>').join('') + '</div>' +
+    '<div class="card"><div class="form-group"><label class="form-label" for="ghl-token">Private Integration Token</label>' +
+      '<input type="password" class="form-input" id="ghl-token" autocomplete="off" placeholder="' +
+      (data.token_set ? 'Saved on this computer. Paste a new one to replace it.' : 'Paste the token from GoHighLevel') + '"></div>' +
+    '<div class="form-group"><label class="form-label" for="ghl-location">Location ID</label>' +
+      '<input type="text" class="form-input" id="ghl-location" autocomplete="off" value="' + escHtml(data.location_id || '') + '"></div>' +
+    '<div class="form-group"><label class="form-label" for="ghl-pipeline">Pipeline</label>' +
+      '<select class="form-input" id="ghl-pipeline" onchange="ghlStages()">' + pipelineOptions + '</select></div>' +
+    '<div class="form-group"><label class="form-label" for="ghl-stage">Stage</label>' +
+      '<select class="form-input" id="ghl-stage">' + stageOptions + '</select></div>' +
+    '<div class="form-group"><label class="form-label"><input type="checkbox" id="ghl-enabled"' +
+      (data.enabled ? ' checked' : '') + '> Transfer interested replies automatically</label>' +
+      '<p class="desc">Off by default. Sellbird will not email or text anyone through GoHighLevel. Your workflows there can use the tag Sellbird - Interested.</p></div>' +
+    '<button type="button" class="btn btn-secondary btn-sm" onclick="testGhl(this)">Test connection</button> ' +
+    '<button type="button" class="btn btn-primary btn-sm" onclick="saveGhl(this)">Save</button></div>' +
+    '<div class="subhead">Transfers</div><div class="card" id="ghl-history">' +
+    (rows || '<div class="row"><div class="grow"><p class="t">None yet</p><p class="s">A positive reply is listed here after Sellbird tries to hand it over.</p></div></div>') +
+    '</div>';
+}
+
+function ghlStages() {
+  const pipeline = document.getElementById('ghl-pipeline');
+  const stage = document.getElementById('ghl-stage');
+  if (!pipeline || !stage || !window._ghlPipelines) return;
+  const found = window._ghlPipelines.find(p => p.id === pipeline.value);
+  const stages = (found && found.stages) || [];
+  stage.innerHTML = '<option value="">No stage</option>' + stages.map(s =>
+    '<option value="' + escHtml(s.id) + '">' + escHtml(s.name) + '</option>').join('');
+}
+
+async function saveGhl(btn) {
+  const token = (document.getElementById('ghl-token').value || '').trim();
+  const body = {
+    location_id: document.getElementById('ghl-location').value,
+    pipeline_id: document.getElementById('ghl-pipeline').value,
+    stage_id: document.getElementById('ghl-stage').value,
+    enabled: document.getElementById('ghl-enabled').checked,
+  };
+  if (token) body.token = token;
+  if (btn) btn.disabled = true;
+  const data = await api('/api/ghl', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (btn) btn.disabled = false;
+  if (!data || data.success === false) {
+    showToast((data && (data.message || data.error)) || 'Could not save.', 'error');
+    return;
+  }
+  showToast(data.enabled ? 'Saved. Transfer is on.' : 'Saved. Transfer stays off.', 'success');
+  loadGhl();
+}
+
+async function testGhl(btn) {
+  if (btn) btn.disabled = true;
+  const body = {
+    location_id: document.getElementById('ghl-location').value,
+    pipeline_id: document.getElementById('ghl-pipeline').value,
+    stage_id: document.getElementById('ghl-stage').value,
+    enabled: document.getElementById('ghl-enabled').checked,
+    token: (document.getElementById('ghl-token').value || '').trim() || undefined,
+  };
+  const saved = await api('/api/ghl', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!saved || saved.success === false) {
+    if (btn) btn.disabled = false;
+    showToast((saved && (saved.message || saved.error)) || 'Save the token and Location ID first.', 'error');
+    return;
+  }
+  const data = await api('/api/ghl/test', {method: 'POST'});
+  if (btn) btn.disabled = false;
+  if (!data || data.success === false) {
+    if (body.enabled) {
+      body.enabled = false;
+      delete body.token;
+      await api('/api/ghl', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    }
+    showToast((data && (data.message || data.error)) || 'Connection failed.', 'error');
+    loadGhl();
+    return;
+  }
+  showToast(data.message || 'Connected.', 'success');
+  loadGhl();
+}
+
+async function retryGhl(id, btn) {
+  if (btn) btn.disabled = true;
+  const data = await api('/api/ghl/retry/' + encodeURIComponent(id), {method: 'POST'});
+  if (!data || data.success === false) showToast((data && (data.message || data.error)) || 'Retry failed.', 'error');
+  else showToast('Transferred.', 'success');
+  loadGhl();
 }
 
 // ── Events and webhooks: what other tools can listen to ──

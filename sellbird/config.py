@@ -895,6 +895,20 @@ class MentionsConfig(BaseModel):
     max_per_search: int = Field(default=10, ge=1, le=50)
 
 
+class GhlConfig(BaseModel):
+    """GoHighLevel. Stays off until you turn it on in the dashboard.
+
+    The Private Integration Token is never stored here. It belongs in
+    ``.env`` as ``GHL_PRIVATE_TOKEN``. A dashboard save is kept in the local
+    database and overrides these values; a server can set them here instead.
+    """
+
+    enabled: bool = False
+    location_id: str = ""
+    pipeline_id: str = ""
+    stage_id: str = ""
+
+
 class WebhookConfig(BaseModel):
     """One address that hears about events (sellbird.events): a reply, a new
     lead, a booking, a stage change. Every request is signed with the secret
@@ -919,6 +933,7 @@ class SellbirdConfig(BaseModel):
     texting: TextingConfig = TextingConfig()
     inbound: InboundConfig = InboundConfig()
     mentions: MentionsConfig = MentionsConfig()
+    ghl: GhlConfig = GhlConfig()
     # The file it was loaded from, so a running Sellbird can re-read the
     # sending mode from that same file (refresh_sending_mode).
     _source_path: str | None = PrivateAttr(default=None)
